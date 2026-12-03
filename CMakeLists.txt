@@ -239,6 +239,12 @@ if(GPUIC_BUILD_TESTS)
       set_tests_properties(${test}_vk PROPERTIES ENVIRONMENT "${_gpuic_test_env};GPUIC_RENDERER=vulkan")
     endif()
   endforeach()
+  if(TARGET host_test)   # types real keys: a window another test opens meanwhile would take the keyboard focus
+    set_tests_properties(host_test PROPERTIES RUN_SERIAL ON)
+    if(GPUIC_TEST_VULKAN)
+      set_tests_properties(host_test_vk PROPERTIES RUN_SERIAL ON)
+    endif()
+  endif()
   if(GPUIC_HAVE_CXX)
     # the C++ layer: the same interface built with the C macros and with the chain must come out identical (needs a display),
     # and the generated chain methods must be what the C header says now (does not)

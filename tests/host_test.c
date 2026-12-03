@@ -47,8 +47,13 @@ static gp_node* view(void* self, gp_ctx* cx)
 }
 /* the embedded window's view: focusable, and counting the keys it gets */
 static gp_focus g_focus;
+static gp_entity g_field; /* a text field in it, which a key focuses (none at first) */
 static void key_down(void* self, gp_ctx* cx, const gp_key_event* ev, void* data)
 {
+    if(g_field.generation) {
+        gp_focus_set(cx, gp_text_input_focus(cx->app, g_field));
+        gp_propagate(cx); /* (a key that is handled types nothing) */
+    }
     if(strcmp(ev->key, "a") == 0) {
         ((Counts*)data)->keys++;
     }
@@ -56,7 +61,7 @@ static void key_down(void* self, gp_ctx* cx, const gp_key_event* ev, void* data)
 static gp_node* key_view(void* self, gp_ctx* cx)
 {
     Counts* c = *(Counts**)self;
-    return gp_div(gp_size_full(), gp_bg(gp_rgb(0x304020)), gp_track_focus(g_focus), gp_on_key_down_data(key_down, c));
+    return gp_div(gp_size_full(), gp_bg(gp_rgb(0x304020)), gp_track_focus(g_focus), gp_on_key_down_data(key_down, c), g_field.generation ? gp_child_view(g_field) : NULL);
 }
 /* white text on a dark ground, for counting the text's pixels */
 static gp_node* text_view(void* self, gp_ctx* cx)
@@ -163,8 +168,8 @@ static void x11_focus_to(unsigned long win)
         sync(x11_display(), 0);
     }
 }
-/* a real key press and release of "a", through the X server (XTest), as a keyboard would make one; false without XTest */
-static bool x11_type_a(void)
+/* a real key press and release, through the X server (XTest), as a keyboard would make one; false without XTest */
+static bool x11_type(unsigned long keysym)
 {
     void* tst = dlopen("libXtst.so.6", RTLD_NOW);
     int (*fake)(void*, unsigned, int, unsigned long) = tst ? (int (*)(void*, unsigned, int, unsigned long))dlsym(tst, "XTestFakeKeyEvent") : NULL;
@@ -174,46 +179,75 @@ static bool x11_type_a(void)
     if(!fake || !keycode || !flush || !d) {
         return false;
     }
-    unsigned code = keycode(d, 0x61 /* XK_a */);
+    unsigned code = keycode(d, keysym);
     fake(d, code, 1, 0);
     fake(d, code, 0, 0);
     flush(d);
     return true;
 }
-/* Whether XTest's keys arrive on this display at all: typed into a plain window of the test's own (XWayland under a desktop that takes
- * emulated input through a portal drops them, Xvfb does not). */
-static bool x11_keys_arrive(void)
+static bool x11_type_a(void)
+{
+    return x11_type(0x61 /* XK_a */);
+}
+/* a mapped window of the test's own, which no SDL knows: a host's; 0 without libX11 */
+static unsigned long x11_plain_window(void)
 {
     void* d = x11_display();
     unsigned long (*root)(void*) = (unsigned long (*)(void*))x11("XDefaultRootWindow");
     unsigned long (*create)(void*, unsigned long, int, int, unsigned, unsigned, unsigned, unsigned long, unsigned long) = (unsigned long (*)(void*, unsigned long, int, int, unsigned, unsigned, unsigned, unsigned long, unsigned long))x11("XCreateSimpleWindow");
     int (*select)(void*, unsigned long, long) = (int (*)(void*, unsigned long, long))x11("XSelectInput");
     int (*map)(void*, unsigned long) = (int (*)(void*, unsigned long))x11("XMapWindow");
-    int (*pending)(void*) = (int (*)(void*))x11("XPending");
-    int (*next)(void*, void*) = (int (*)(void*, void*))x11("XNextEvent");
-    int (*focus)(void*, unsigned long, int, unsigned long) = (int (*)(void*, unsigned long, int, unsigned long))x11("XSetInputFocus");
-    int (*destroy)(void*, unsigned long) = (int (*)(void*, unsigned long))x11("XDestroyWindow");
-    if(!d || !root || !create || !select || !map || !pending || !next || !focus || !destroy) {
-        return false;
+    int (*check)(void*, unsigned long, long, void*) = (int (*)(void*, unsigned long, long, void*))x11("XCheckWindowEvent");
+    if(!d || !root || !create || !select || !map || !check) {
+        return 0;
     }
-    unsigned long win = create(d, root(d), 0, 0, 40, 40, 0, 0, 0);
+    unsigned long win = create(d, root(d), 0, 0, 120, 80, 0, 0, 0);
     select(d, win, (1L << 0) | (1L << 17)); /* KeyPressMask, StructureNotifyMask */
     map(d, win);
-    long ev[24];                            /* (an XEvent: its type first) */
-    bool mapped = false, typed = false, got = false;
-    for(int i = 0; i < 300 && !got; i++) {
-        while(pending(d)) {
-            next(d, ev);
-            mapped |= (int)ev[0] == 19; /* MapNotify */
-            got |= (int)ev[0] == 2;     /* KeyPress */
+    long ev[24] = { 0 };                    /* (an XEvent: its type first) */
+    for(int i = 0; i < 1000 && (int)ev[0] != 19 /* MapNotify */; i++) {
+        if(!check(d, win, 1L << 17, ev)) {
+            usleep(2000);
         }
-        if(mapped && !typed) {
-            focus(d, win, 2, 0);
-            typed = x11_type_a();
-        }
+    }
+    return win;
+}
+static void x11_destroy(unsigned long win)
+{
+    int (*destroy)(void*, unsigned long) = (int (*)(void*, unsigned long))x11("XDestroyWindow");
+    int (*sync)(void*, int) = (int (*)(void*, int))x11("XSync");
+    if(destroy && sync) {
+        destroy(x11_display(), win);
+        sync(x11_display(), 0);
+    }
+}
+/* the pointer to (20, 20) in `win` */
+static void x11_point_at(unsigned long win)
+{
+    int (*warp)(void*, unsigned long, unsigned long, int, int, unsigned, unsigned, int, int) = (int (*)(void*, unsigned long, unsigned long, int, int, unsigned, unsigned, int, int))x11("XWarpPointer");
+    int (*sync)(void*, int) = (int (*)(void*, int))x11("XSync");
+    if(warp && sync) {
+        warp(x11_display(), 0, win, 0, 0, 0, 0, 20, 20);
+        sync(x11_display(), 0);
+    }
+}
+/* Whether XTest's keys arrive on this display at all: typed into a plain window of the test's own (XWayland under a desktop that takes
+ * emulated input through a portal drops them, Xvfb does not). */
+static bool x11_keys_arrive(void)
+{
+    int (*check)(void*, unsigned long, long, void*) = (int (*)(void*, unsigned long, long, void*))x11("XCheckWindowEvent");
+    unsigned long win = x11_plain_window();
+    if(!win || !check) {
+        return false;
+    }
+    x11_focus_to(win);
+    long ev[24];
+    bool got = false, typed = x11_type_a();
+    for(int i = 0; i < 300 && typed && !got; i++) {
+        got = check(x11_display(), win, 1L << 0, ev);
         usleep(2000);
     }
-    destroy(d, win);
+    x11_destroy(win);
     return got;
 }
 /* the parent of an X11 window, through the libX11 SDL has loaded */
@@ -370,6 +404,54 @@ int main(void)
         }
 #endif
     }
+
+#ifndef _WIN32
+    /* Keys before any press: the host's window has the focus, the pointer is over the embedded one, and X gives that one the keys. A window of
+     * another connection is the host: SDL then has no focused window. */
+    unsigned long host = !getenv("WAYLAND_DISPLAY") && x11_keys_arrive() ? x11_plain_window() : 0;
+    if(host) {
+        static Counts ch;
+        Counts* ph = &ch;
+        g_field = gp_text_input_new(b, &(gp_text_input_options){ .width = 80 });
+        gp_window* wh = gp_open_window(b, &(gp_window_options){ .title = "host_test hover", .width = 100, .height = 60, .parent = (void*)(uintptr_t)host }, gp_view_new(b, sizeof ph, &ph, key_view, NULL));
+        CHECK(wh != NULL, "a window opens inside another program's");
+        if(wh) {
+            unsigned long xh = (unsigned long)(uintptr_t)gp_window_native(wh);
+            run_for(b, NULL, 200);
+            gp_ctx hx = gp_ctx_for_window(b, wh, GP_ENTITY_NULL);
+            gp_focus_set(&hx, g_focus);
+            x11_focus_to(host);
+            x11_point_at(xh);
+            run_for(b, NULL, 200);
+            x11_type_a();
+            run_for(b, NULL, 200);
+            CHECK(ch.keys == 1, "a key typed with the pointer over it reached it, never pressed (%d)", ch.keys);
+            CHECK(x11_focus() == host, "and a key alone left the host its focus");
+            CHECK(gp_text_input_text(b, g_field)[0] == 0, "the key that focused the field did not type into it (\"%s\")", gp_text_input_text(b, g_field));
+            x11_type_a();
+            x11_type_a();
+            run_for(b, NULL, 200);
+            x11_type_a();
+            run_for(b, NULL, 200);
+            CHECK(strcmp(gp_text_input_text(b, g_field), "aaa") == 0, "text typed into the field: \"%s\", want \"aaa\"", gp_text_input_text(b, g_field));
+            CHECK(x11_focus() == xh, "and text took the focus, so that the rest follows wherever the pointer goes");
+            x11_focus_to(host);
+            run_for(b, NULL, 200);
+            for(int i = 0; i < 2; i++) { /* the keypad's 5 with Num Lock one way and the other: one of them is text */
+                x11_type(0xffb5 /* XK_KP_5 */);
+                run_for(b, NULL, 100);
+                x11_type(0xff7f /* XK_Num_Lock */);
+                run_for(b, NULL, 100);
+            }
+            CHECK(strcmp(gp_text_input_text(b, g_field), "aaa5") == 0, "and from the keypad: \"%s\", want \"aaa5\"", gp_text_input_text(b, g_field));
+            gp_window_close(wh);
+            run_for(b, NULL, 50);
+        }
+        x11_destroy(host);
+    } else {
+        printf("(keys before any press not tried: no XTest keys here)\n");
+    }
+#endif
 
     /* a quits; freeing it drops its entities, and b goes on */
     gp_quit(a);

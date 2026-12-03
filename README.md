@@ -230,6 +230,8 @@ gp_app_free(app);                                 /* the view closes: windows, t
 * **Keys:** the host's top-level window holds the keyboard focus, and a child window would get keys only while the pointer is over it (X11)
   or not at all (Windows). So a press in an embedded window takes the focus (`XSetInputFocus`, falling back to the parent when the window
   goes; `SetFocus`), as plugin views do; the host gets it back when the user clicks the host. SDL also gives a window the focus when it opens.
+  Until a press, the keys X sends an embedded window under the pointer reach its handlers and leave the host its focus, unless a text field
+  has gpuic's focus: typing into it takes the keyboard too.
 * **`examples/clap_view.c`** is all of this as a CLAP plugin: a stereo effect that passes audio through, whose editor is a gpuic view
   with a text field and a button, stepped from the host's timer (`clap.timer-support`) and embedded with `gui.set_parent`. What the user
   changes (the text, the clicks) lives in the plugin, not the editor, which the host frees whenever it hides it: it is saved with the
@@ -253,7 +255,8 @@ gp_app_free(app);                                 /* the view closes: windows, t
 
 `tests/host_test.c` steps two apps by hand: timers and drawing through steps, a click on one app's window taken by the other's step, one
 app freed while the other goes on, and a window embedded in another (its native parent checked) and resized; then, with the focus on the
-parent, a press in an embedded window takes it, and on X11 a real key typed through the X server (XTest) reaches the window's key handler.
+parent, a press in an embedded window takes it, and on X11 a real key typed through the X server (XTest) reaches the window's key handler,
+also with the pointer over a window that was never pressed.
 It runs on X11 and Windows. The real key is not tried under a Wayland desktop (its XWayland asks the user, through a portal, before it
 takes XTest's input: a box pops up); a private X server (`Xwayland :77`, then run the test with `DISPLAY=:77` and `WAYLAND_DISPLAY` unset)
 or Xvfb, as CI uses, tries it. Where it is tried, the test types into a window of its own first and judges only if keys arrive there.

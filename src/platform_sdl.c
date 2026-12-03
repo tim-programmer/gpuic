@@ -713,10 +713,41 @@ static bool real_key(Uint32 which)
 }
 static bool injected_text(const char* text);
 
+/* A key event SDL gives no window: none of its windows has the focus. X still sends an embedded window the keys typed while the pointer is
+ * over it and its host has the focus, so the key is for the window under the pointer. */
+static bool unfocused_key(const SDL_Event* e)
+{
+    return (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP) && !e->key.windowID;
+}
+static gp_window* key_window(gp_app* app, const SDL_Event* e)
+{
+    if(!unfocused_key(e)) {
+        return gp_app_window_by_id(app, e->key.windowID);
+    }
+    SDL_Window* under = SDL_GetMouseFocus();
+    gp_window* w = under ? gp_app_window_by_id(app, SDL_GetWindowID(under)) : NULL;
+    return w && ((sdl_window*)w->platform)->embedded ? w : NULL;
+}
+/* The text of such a key, which SDL sends only to a focused window. Text also takes the focus: SDL sends what follows. */
+static void unfocused_text(gp_window* w, const SDL_KeyboardEvent* key)
+{
+    SDL_Keycode c = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
+    const char* name = SDL_GetKeyName(c); /* (the keypad's keys have codes of their own, and names such as "Keypad 5") */
+    if(strncmp(name, "Keypad ", 7) == 0 && strlen(name) == 8 && ((key->mod & SDL_KMOD_NUM) || strchr("/*-+", name[7]))) {
+        c = (SDL_Keycode)name[7];
+    }
+    if(c >= 0x20 && c != SDLK_DELETE && c < SDLK_EXTENDED_MASK && !(key->mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT))) {
+        take_focus(w);
+        char text[5] = { 0 };
+        SDL_UCS4ToUTF8(c, text);
+        gp_window_on_text(w, text);
+    }
+}
+
 static void dispatch(gp_app* app, const SDL_Event* e)
 {
     gp_window* w;
-    SDL_Window* target = SDL_GetWindowFromEvent(e);
+    SDL_Window* target = unfocused_key(e) ? SDL_GetMouseFocus() : SDL_GetWindowFromEvent(e);
     gp_app* owner = target ? SDL_GetPointerProperty(SDL_GetWindowProperties(target), APP_PROP, NULL) : NULL;
     if(owner) {
         app = owner; /* several apps share SDL's one queue: a window's events go to the app that opened it, whichever app took them */
@@ -824,8 +855,13 @@ static void dispatch(gp_app* app, const SDL_Event* e)
             }
             char buf[8];
             const char* name = key_name(e->key.key, buf);
-            if(name && (w = gp_app_window_by_id(app, e->key.windowID))) {
+            w = key_window(app, e);
+            bool text = w && unfocused_key(e) && SDL_TextInputActive(sdl_win(w)); /* (before the key's handler, which may focus a field: the key is not for it) */
+            if(w && name) {
                 gp_window_on_key(w, name, map_mods(e->key.mod), e->key.repeat);
+            }
+            if(text) {
+                unfocused_text(w, &e->key);
             }
             break;
         }
@@ -835,7 +871,7 @@ static void dispatch(gp_app* app, const SDL_Event* e)
             }
             char buf[8];
             const char* name = key_name(e->key.key, buf);
-            if(name && (w = gp_app_window_by_id(app, e->key.windowID))) {
+            if(name && (w = key_window(app, e))) {
                 gp_window_on_key_up(w, name, map_mods(e->key.mod));
             }
             break;
